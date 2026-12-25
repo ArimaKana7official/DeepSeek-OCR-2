@@ -1,0 +1,76 @@
+diff --git a/vllm_ascend/ops/qwen2_decoder.py b/vllm_ascend/ops/qwen2_decoder.py
+index c82e45b8a..79a12cfc7 100644
+--- a/vllm_ascend/ops/qwen2_decoder.py
++++ b/vllm_ascend/ops/qwen2_decoder.py
+@@ -230,7 +230,7 @@ class AscendQwen2Model(Qwen2Model):
+         for decoder_layer in self.layers[: self.config.num_hidden_layers]:
+             hidden_states = decoder_layer(
+                 hidden_states,
+-                attention_mask=causal_mask_mapping[decoder_layer.attention_type],
++                attention_mask=causal_mask_mapping[getattr(decoder_layer, "attention_type", "full_attention")],
+                 position_ids=position_ids,
+                 past_key_values=past_key_values,
+                 use_cache=use_cache,
+@@ -249,6 +249,8 @@ class AscendQwen2Model(Qwen2Model):
+ class AscendQwen2DecoderLayer(Qwen2DecoderLayer):
+     def __init__(self, config: Qwen2Config, layer_idx: int):
+         super().__init__(config, layer_idx)
++        layer_types = getattr(config, "layer_types", None)
++        self.attention_type = layer_types[layer_idx] if layer_types else "full_attention"
+         self.self_attn = AscendQwen2Attention(config=config, layer_idx=layer_idx)
+         self.input_layernorm = AscendQwen2RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+         self.post_attention_layernorm = AscendQwen2RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+diff --git a/vllm_ascend/ops/rel_pos_attention.py b/vllm_ascend/ops/rel_pos_attention.py
+index 2c30ee682..302020154 100644
+--- a/vllm_ascend/ops/rel_pos_attention.py
++++ b/vllm_ascend/ops/rel_pos_attention.py
+@@ -2,6 +2,8 @@ import torch
+ import torch_npu
+ from vllm.model_executor.models.deepencoder import RelPosAttention, add_decomposed_rel_pos
+ 
++from vllm_ascend.utils import is_950
++
+ 
+ class AscendRelPosAttention(RelPosAttention):
+     def forward(self, x: torch.Tensor) -> torch.Tensor:
+@@ -19,21 +21,26 @@ class AscendRelPosAttention(RelPosAttention):
+         k = k.view(B, self.num_heads, H * W, -1)
+         v = v.view(B, self.num_heads, H * W, -1)
+ 
++        attn_bias = None
+         if self.use_rel_pos:
+             assert rel_h is not None and rel_w is not None
+             rel_h = rel_h.view(B, self.num_heads, rel_h.size(1), rel_h.size(2), rel_h.size(3))
+             rel_w = rel_w.view(B, self.num_heads, rel_w.size(1), rel_w.size(2), rel_w.size(3))
+             attn_bias = (rel_h + rel_w).view(B, self.num_heads, rel_h.size(2), rel_h.size(3) * rel_w.size(4))
+-            x = torch_npu.npu_prompt_flash_attention(
+-                q,
+-                k,
+-                v,
+-                pse_shift=attn_bias,
++
++        if is_950():
++            attn_kwargs = {"pse_shift": attn_bias.contiguous()} if attn_bias is not None else {}
++            x, _ = torch_npu.npu_fused_infer_attention_score(
++                q.contiguous(),
++                k.contiguous(),
++                v.contiguous(),
+                 input_layout="BNSD",
+-                scale_value=self.scale,
++                scale=self.scale,
+                 num_heads=self.num_heads,
++                **attn_kwargs,
+             )
+         else:
++            attn_kwargs = {"pse_shift": attn_bias} if attn_bias is not None else {}
+             x = torch_npu.npu_prompt_flash_attention(
+                 q,
+                 k,
+@@ -41,6 +48,7 @@ class AscendRelPosAttention(RelPosAttention):
+                 input_layout="BNSD",
+                 scale_value=self.scale,
+                 num_heads=self.num_heads,
++                **attn_kwargs,
+             )
+ 
+         x = x.view(B, self.num_heads, H, W, -1).permute(0, 2, 3, 1, 4).reshape(B, H, W, -1)

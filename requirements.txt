@@ -1,0 +1,6 @@
+openai>=1.60.0
+pillow>=10.0.0
+tqdm>=4.66.0
+pypdfium2>=4.30.0
+pandas>=2.0.0
+numpy>=1.24.0
